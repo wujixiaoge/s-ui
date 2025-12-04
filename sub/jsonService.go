@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
@@ -48,7 +49,7 @@ type JsonService struct {
 	LinkService
 }
 
-func (j *JsonService) GetJson(subId string, format string) (*string, []string, error) {
+func (j *JsonService) GetJson(subId string, _ string) (*string, []string, error) {
 	var jsonConfig map[string]interface{}
 
 	client, inDatas, err := j.getData(subId)
@@ -67,9 +68,9 @@ func (j *JsonService) GetJson(subId string, format string) (*string, []string, e
 		tagNumEnable = 1
 	}
 	for index, link := range links {
-		json, tag, err := util.GetOutbound(link, (index+1)*tagNumEnable)
+		outbound, tag, err := util.GetOutbound(link, (index+1)*tagNumEnable)
 		if err == nil && len(tag) > 0 {
-			*outbounds = append(*outbounds, *json)
+			*outbounds = append(*outbounds, *outbound)
 			*outTags = append(*outTags, tag)
 		}
 	}
@@ -84,12 +85,21 @@ func (j *JsonService) GetJson(subId string, format string) (*string, []string, e
 	jsonConfig["outbounds"] = outbounds
 
 	// Add other objects from settings
-	j.addOthers(&jsonConfig)
+	err = j.addOthers(&jsonConfig)
+	if err != nil {
+		return nil, nil, err
+	}
 
-	result, _ := json.MarshalIndent(jsonConfig, "", "  ")
+	result, err := json.MarshalIndent(jsonConfig, "", "  ")
+	if err != nil {
+		return nil, nil, err
+	}
 	resultStr := string(result)
 
-	updateInterval, _ := j.SettingService.GetSubUpdates()
+	updateInterval, err := j.SettingService.GetSubUpdates()
+	if err != nil {
+		return nil, nil, err
+	}
 	headers := util.GetHeaders(client, updateInterval)
 
 	return &resultStr, headers, nil
@@ -98,10 +108,41 @@ func (j *JsonService) GetJson(subId string, format string) (*string, []string, e
 func (j *JsonService) getData(subId string) (*model.Client, []*model.Inbound, error) {
 	db := database.GetDB()
 	client := &model.Client{}
-	err := db.Model(model.Client{}).Where("enable = true and name = ?", subId).First(client).Error
+	// Remove enable = true check to allow re-enabled clients to work
+	err := db.Model(model.Client{}).Where("name = ?", subId).First(client).Error
 	if err != nil {
 		return nil, nil, err
 	}
+
+	now := time.Now().Unix()
+
+	// Auto-enable client if it was disabled but subscription is now valid
+	// This must be done BEFORE checking expiry/volume to allow renewed subscriptions to work
+	if !client.Enable {
+		// Check if subscription is valid (not expired and not over volume limit)
+		isExpired := client.Expiry > 0 && client.Expiry < now
+		isOverVolume := client.Volume > 0 && (client.Up+client.Down) > client.Volume
+
+		if !isExpired && !isOverVolume {
+			// Re-enable the client since subscription is valid
+			err = db.Model(model.Client{}).Where("id = ?", client.Id).Update("enable", true).Error
+			if err != nil {
+				return nil, nil, err
+			}
+			client.Enable = true
+		}
+	}
+
+	// Check if client has expired
+	if client.Expiry > 0 && client.Expiry < now {
+		return nil, nil, fmt.Errorf("client subscription has expired")
+	}
+
+	// Check if client has exceeded volume limit
+	if client.Volume > 0 && (client.Up+client.Down) > client.Volume {
+		return nil, nil, fmt.Errorf("client has exceeded volume limit")
+	}
+
 	var clientInbounds []uint
 	err = json.Unmarshal(client.Inbounds, &clientInbounds)
 	if err != nil {
@@ -245,7 +286,7 @@ func (j *JsonService) addDefaultOutbounds(outbounds *[]map[string]interface{}, o
 }
 
 func (j *JsonService) addOthers(jsonConfig *map[string]interface{}) error {
-	rules_start := []interface{}{
+	rulesStart := []interface{}{
 		map[string]interface{}{
 			"action": "sniff",
 		},
@@ -255,7 +296,7 @@ func (j *JsonService) addOthers(jsonConfig *map[string]interface{}) error {
 			"outbound":   "direct",
 		},
 	}
-	rules_end := []interface{}{
+	rulesEnd := []interface{}{
 		map[string]interface{}{
 			"clash_mode": "Global",
 			"action":     "route",
@@ -265,7 +306,7 @@ func (j *JsonService) addOthers(jsonConfig *map[string]interface{}) error {
 	route := map[string]interface{}{
 		"auto_detect_interface": true,
 		"final":                 "proxy",
-		"rules":                 rules_start,
+		"rules":                 rulesStart,
 	}
 
 	othersStr, err := j.SettingService.GetSubJsonExt()
@@ -297,8 +338,8 @@ func (j *JsonService) addOthers(jsonConfig *map[string]interface{}) error {
 		route["rule_set"] = othersJson["rule_set"]
 	}
 	if settingRules, ok := othersJson["rules"].([]interface{}); ok {
-		rules := append(rules_start, settingRules...)
-		route["rules"] = append(rules, rules_end...)
+		rules := append(rulesStart, settingRules...)
+		route["rules"] = append(rules, rulesEnd...)
 	}
 	if defaultDomainResolver, ok := othersJson["default_domain_resolver"].(string); ok {
 		route["default_domain_resolver"] = defaultDomainResolver
